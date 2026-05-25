@@ -268,14 +268,13 @@ class InstallerGUI:
     def run_windows_installer(self, path, ext):
         """Windows安装逻辑"""
         if ext == '.msi':
-            cmd = ['msiexec', '/i', path, '/qn', '/norestart']
+            cmd = ['msiexec', '/i', path]
         elif ext in ['.bat', '.cmd']:
             cmd = ['cmd', '/c', path]
         else:
-            # .exe 文件
-            cmd = [path, '/S', '/silent', '/quiet']
+            cmd = [path]
 
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
         return result.returncode == 0
 
     def run_linux_installer(self, path, ext):
