@@ -3,6 +3,7 @@
 """
 安装包批量安装工具
 支持扫描文件夹及子文件夹中的安装包，提供GUI界面选择和批量安装
+根据磁盘类型智能选择安装策略：SSD并行安装，HDD串行安装
 """
 
 import os
@@ -11,6 +12,8 @@ import subprocess
 import platform
 import threading
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from queue import Queue
 from tkinter import (
     Tk, Frame, Label, Button, Checkbutton, BooleanVar,
     filedialog, messagebox, scrolledtext, ttk
@@ -36,8 +39,12 @@ class InstallerGUI:
         self.installers = []
         self.selected_installers = {}
         self.install_vars = {}
+        self.disk_type = self.detect_disk_type()
+        self.is_ssd = self.disk_type['is_ssd']
+        self.max_parallel = 3 if self.is_ssd else 1
 
         self.setup_ui()
+        self.display_disk_info()
 
     def setup_ui(self):
         # 顶部路径选择区域
@@ -106,6 +113,112 @@ class InstallerGUI:
 
         self.status_label = Label(self.root, text="就绪", fg='blue')
         self.status_label.pack(pady=5)
+
+    def display_disk_info(self):
+        """在状态栏显示磁盘类型信息"""
+        disk_info = self.disk_type
+        if disk_info['is_ssd']:
+            info_text = f"系统盘: {disk_info['name']} (SSD) - 支持并行安装"
+            self.status_label.config(text=info_text, fg='green')
+        else:
+            info_text = f"系统盘: {disk_info['name']} (HDD) - 串行安装"
+            self.status_label.config(text=info_text, fg='orange')
+
+    def detect_disk_type(self):
+        """检测系统盘类型（SSD或HDD）"""
+        if self.current_os == 'Windows':
+            return self.detect_windows_disk_type()
+        elif self.current_os == 'Linux':
+            return self.detect_linux_disk_type()
+        elif self.current_os == 'Darwin':
+            return self.detect_mac_disk_type()
+        else:
+            return {'is_ssd': False, 'name': '未知'}
+
+    def detect_windows_disk_type(self):
+        """Windows系统检测磁盘类型"""
+        try:
+            result = subprocess.run(
+                ['powershell', '-Command',
+                 'Get-PhysicalDisk | Select-Object FriendlyName,MediaType | ConvertTo-Json'],
+                capture_output=True, text=True, timeout=10
+            )
+
+            if result.returncode == 0 and result.stdout.strip():
+                output = result.stdout.strip()
+                if 'SSD' in output:
+                    return {'is_ssd': True, 'name': 'SSD'}
+                elif 'HDD' in output:
+                    return {'is_ssd': False, 'name': 'HDD'}
+
+            result = subprocess.run(
+                ['wmic', 'diskdrive', 'get', 'model,mediaType', '/format:csv'],
+                capture_output=True, text=True, timeout=10
+            )
+
+            if result.returncode == 0:
+                output = result.stdout.lower()
+                if 'ssd' in output or 'solid' in output:
+                    return {'is_ssd': True, 'name': 'SSD'}
+                elif 'hdd' in output or 'hard' in output:
+                    return {'is_ssd': False, 'name': 'HDD'}
+
+            return {'is_ssd': True, 'name': 'SSD (推测)'}
+        except Exception:
+            return {'is_ssd': True, 'name': 'SSD (默认)'}
+
+    def detect_linux_disk_type(self):
+        """Linux系统检测磁盘类型"""
+        try:
+            system_disk = self.get_linux_system_disk()
+            rotational_path = f'/sys/block/{system_disk}/queue/rotational'
+
+            if os.path.exists(rotational_path):
+                with open(rotational_path, 'r') as f:
+                    is_rotational = int(f.read().strip())
+                    return {
+                        'is_ssd': not bool(is_rotational),
+                        'name': 'SSD' if not is_rotational else 'HDD'
+                    }
+            return {'is_ssd': True, 'name': 'SSD (推测)'}
+        except Exception:
+            return {'is_ssd': True, 'name': 'SSD (默认)'}
+
+    def get_linux_system_disk(self):
+        """获取Linux系统盘设备名"""
+        try:
+            result = subprocess.run(
+                ['df', '/'],
+                capture_output=True, text=True, timeout=5
+            )
+            if result.returncode == 0:
+                lines = result.stdout.strip().split('\n')
+                if len(lines) > 1:
+                    device = lines[1].split()[0]
+                    if device.startswith('/dev/'):
+                        return os.path.basename(device).replace('!', '/')
+            return 'sda'
+        except Exception:
+            return 'sda'
+
+    def detect_mac_disk_type(self):
+        """macOS系统检测磁盘类型"""
+        try:
+            result = subprocess.run(
+                ['system_profiler', 'SPDisksDataType'],
+                capture_output=True, text=True, timeout=10
+            )
+
+            if result.returncode == 0:
+                output = result.stdout.lower()
+                if 'ssd' in output:
+                    return {'is_ssd': True, 'name': 'SSD'}
+                elif 'hdd' in output or 'hard' in output:
+                    return {'is_ssd': False, 'name': 'HDD'}
+
+            return {'is_ssd': True, 'name': 'SSD (推测)'}
+        except Exception:
+            return {'is_ssd': True, 'name': 'SSD (默认)'}
 
     def on_mousewheel(self, event):
         self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
@@ -213,20 +326,33 @@ class InstallerGUI:
             messagebox.showwarning("警告", "请至少选择一个安装包")
             return
 
-        if not messagebox.askyesno("确认", f"确定要安装选中的 {len(selected)} 个安装包吗？"):
+        strategy = "并行安装" if (self.is_ssd and len(selected) >= 2) else "串行安装"
+        install_info = f"确定要安装选中的 {len(selected)} 个安装包吗？\n\n安装策略: {strategy}"
+        if self.is_ssd:
+            install_info += f" (最多{self.max_parallel}个同时)"
+
+        if not messagebox.askyesno("确认", install_info):
             return
 
         self.install_btn.config(state='disabled')
         self.progress['maximum'] = len(selected)
         self.progress['value'] = 0
 
-        # 在后台线程中执行安装
         thread = threading.Thread(target=self.install_packages, args=(selected,))
         thread.daemon = True
         thread.start()
 
     def install_packages(self, selected):
         """安装软件包"""
+        total = len(selected)
+
+        if self.is_ssd and len(selected) >= 2:
+            self.install_packages_parallel(selected)
+        else:
+            self.install_packages_serial(selected)
+
+    def install_packages_serial(self, selected):
+        """串行安装（机械硬盘使用）"""
         total = len(selected)
 
         for idx, installer in enumerate(selected, 1):
@@ -245,6 +371,51 @@ class InstallerGUI:
             self.root.after(0, lambda v=idx: self.progress.config(value=v))
 
         self.root.after(0, self.install_complete)
+
+    def install_packages_parallel(self, selected):
+        """并行安装（固态硬盘使用）"""
+        total = len(selected)
+        completed = {'count': 0}
+        lock = threading.Lock()
+
+        def install_worker(installer):
+            """并行安装的工作线程"""
+            success = self.run_installer(installer)
+            with lock:
+                completed['count'] += 1
+                self.root.after(0, lambda c=completed['count'], s=success, n=installer['name']:
+                              self.update_parallel_progress(c, total, s, n))
+            return success
+
+        self.log(f"检测到SSD，开始并行安装（最多{self.max_parallel}个同时）")
+        self.root.after(0, lambda: self.status_label.config(
+            text=f"SSD模式：并行安装中..."
+        ))
+
+        with ThreadPoolExecutor(max_workers=self.max_parallel) as executor:
+            futures = {executor.submit(install_worker, installer): installer
+                      for installer in selected}
+
+            for future in as_completed(futures):
+                installer = futures[future]
+                try:
+                    future.result()
+                except Exception as e:
+                    self.root.after(0, lambda n=installer['name'], err=str(e):
+                                  self.log(f"✗ {n} 安装异常: {err}"))
+
+        self.root.after(0, self.install_complete)
+
+    def update_parallel_progress(self, completed_count, total, success, name):
+        """更新并行安装进度"""
+        self.progress['value'] = completed_count
+        self.status_label.config(
+            text=f"正在安装 ({completed_count}/{total}): {name}"
+        )
+        if success:
+            self.log(f"✓ {name} 安装成功")
+        else:
+            self.log(f"✗ {name} 安装失败")
 
     def run_installer(self, installer):
         """执行单个安装包"""
